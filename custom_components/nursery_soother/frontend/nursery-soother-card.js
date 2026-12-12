@@ -701,7 +701,7 @@ class NurserySootherCard extends HTMLElement {
           aria-atomic="true"
           hidden
         >
-          <span class="banner-text">Attention needed — check child and devices</span>
+          <span class="banner-text attention-text">Attention needed</span>
           <button
             class="banner-action attend-button"
             type="button"
@@ -826,6 +826,10 @@ class NurserySootherCard extends HTMLElement {
 
     const attentionBanner = this.shadowRoot.querySelector(".attention-banner");
     attentionBanner.hidden = !attention;
+    this._setTextIfChanged(
+      this.shadowRoot.querySelector(".attention-text"),
+      policyState?.attributes?.attention_message || "Attention needed — check the nursery",
+    );
     const attendButton = this.shadowRoot.querySelector(".attend-button");
     attendButton.disabled = !cameraState;
 
@@ -869,13 +873,16 @@ class NurserySootherCard extends HTMLElement {
       .map((key) => this._config[key])
       .filter((entityId) => !this._state(entityId));
     const warning = this.shadowRoot.querySelector(".entity-warning");
-    warning.hidden = missingEntities.length === 0;
-    this._setTextIfChanged(
-      warning,
-      missingEntities.length
-        ? `Entity not found: ${missingEntities.join(", ")}`
-        : "",
-    );
+    const warnings = [];
+    if (missingEntities.length) {
+      warnings.push(`Entity not found: ${missingEntities.join(", ")}`);
+    }
+    const problems = policyState?.attributes?.dependency_problems;
+    if (Array.isArray(problems) && !attention) {
+      warnings.push(...problems);
+    }
+    warning.hidden = warnings.length === 0;
+    this._setTextIfChanged(warning, warnings.join(" "));
 
     this._updateCamera(cameraState);
   }
@@ -1085,13 +1092,13 @@ class NurserySootherCard extends HTMLElement {
     this._update();
     try {
       await this._hass.callService(domain, service, data);
-    } catch (_error) {
+    } catch (error) {
       this.dispatchEvent(
         new CustomEvent("hass-notification", {
           bubbles: true,
           composed: true,
           detail: {
-            message: "Nursery Soother could not apply the requested action.",
+            message: error?.message || `Home Assistant could not run ${domain}.${service}.`,
           },
         }),
       );

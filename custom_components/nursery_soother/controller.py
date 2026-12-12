@@ -56,7 +56,11 @@ from homeassistant.core import (
     HomeAssistant,
     callback,
 )
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    ServiceNotFound,
+    ServiceValidationError,
+)
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.network import is_hass_url
@@ -125,9 +129,6 @@ ESCALATION_CRY_ACTIVE_SECONDS_THRESHOLD = 6.0
 type ControllerListener = Callable[[], None]
 type CryNotificationFingerprint = tuple[int, SoothingLevel, SoothingLevel | None, bool]
 
-_REQUIRED_MEDIA_PLAYER_FEATURES = (
-    MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.VOLUME_SET
-)
 _STOP_MEDIA_PLAYER_FEATURES = (
     MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.PAUSE
 )
@@ -212,6 +213,7 @@ class NurserySootherController:
         self._last_cry_notification: _CryNotificationDelivery | None = None
         self._evidence = CryEvidence(self.settings.evidence_window_seconds)
         self._last_error: str | None = None
+        self._output_failure: str | None = None
         self._last_reason = "initialized"
         self._last_transition_at = dt_util.utcnow()
 
@@ -223,7 +225,7 @@ class NurserySootherController:
         self._cancel_settling: CALLBACK_TYPE | None = None
         self._cancel_attention: CALLBACK_TYPE | None = None
         self._timer_deadlines: dict[str, datetime] = {}
-        self._dependency_issues: set[str] = set()
+        self._dependency_issues: dict[str, str] = {}
         self._baseline_previewing = False
         self._owns_playback = False
         self._playback_interrupted = False
@@ -362,6 +364,15 @@ class NurserySootherController:
         }
 
     @property
+    def _attention_message(self) -> str | None:
+        """Describe the current attention request using only controller-owned text."""
+        if not self.attention_required:
+            return None
+        if self.recommendation is Recommendation.ATTEND:
+            return "Crying continued through the attention deadline. Check the nursery."
+        return self._last_reason[0].upper() + self._last_reason[1:] + "."
+
+    @property
     def status_attributes(self) -> dict[str, Any]:
         """Return privacy-safe evidence and countdown data for status consumers."""
         now = dt_util.utcnow()
@@ -376,6 +387,8 @@ class NurserySootherController:
         }
         next_countdown = next(iter(countdowns), None)
         return {
+            "attention_message": self._attention_message,
+            "dependency_problems": list(self._dependency_issues.values()),
             "session_started_at": (
                 self._session_started_at.isoformat()
                 if self.enabled and self._session_started_at is not None
@@ -470,7 +483,7 @@ class NurserySootherController:
             self._transition(
                 SootherState.ATTENTION_REQUIRED,
                 Recommendation.CHECK_DEVICES,
-                "dependency unavailable at startup",
+                " ".join(self._dependency_issues.values()).rstrip("."),
             )
             await self._async_notify_dependency_problem()
             return
@@ -491,6 +504,9 @@ class NurserySootherController:
         self._session_started_at = dt_util.utcnow()
         if not await self._async_ensure_playback():
             self._session_started_at = None
+            await self._async_handle_playback_recovery_failure(
+                "could not restore speaker playback at startup"
+            )
             return
         self._transition(
             SootherState.SOOTHING,
@@ -613,7 +629,8 @@ class NurserySootherController:
             await self.async_toggle_from_trigger()
         except HomeAssistantError as err:
             _LOGGER.warning(
-                "Nursery physical toggle action failed (%s)", type(err).__name__
+                "Nursery physical toggle action failed (%s)",
+                err,
             )
 
     async def _async_increase_triggered(
@@ -627,7 +644,8 @@ class NurserySootherController:
             await self.async_increase_from_trigger()
         except HomeAssistantError as err:
             _LOGGER.warning(
-                "Nursery physical increase action failed (%s)", type(err).__name__
+                "Nursery physical increase action failed (%s)",
+                err,
             )
 
     async def _async_decrease_triggered(
@@ -641,7 +659,8 @@ class NurserySootherController:
             await self.async_decrease_from_trigger()
         except HomeAssistantError as err:
             _LOGGER.warning(
-                "Nursery physical decrease action failed (%s)", type(err).__name__
+                "Nursery physical decrease action failed (%s)",
+                err,
             )
 
     def _log_physical_trigger_setup(
@@ -746,6 +765,7 @@ class NurserySootherController:
         async with self._lock:
             self._ensure_started()
             requested = bool(enabled)
+            self._output_failure = None
             if requested == self._baseline_previewing:
                 return
             if requested:
@@ -771,34 +791,37 @@ class NurserySootherController:
                     raise ServiceValidationError(
                         translation_domain=DOMAIN,
                         translation_key="devices_unavailable",
+                        translation_placeholders={"reason": "Speaker is unavailable."},
                     )
                 if not await self._async_prepare_explicit_sonos_takeover():
-                    raise HomeAssistantError(
-                        translation_domain=DOMAIN,
-                        translation_key="baseline_preview_failed",
-                    )
+                    raise self._preview_error()
                 self._baseline_previewing = True
                 if await self._async_ensure_playback():
                     self._emit_update()
                     return
                 self._baseline_previewing = False
                 self._emit_update()
-                raise HomeAssistantError(
-                    translation_domain=DOMAIN,
-                    translation_key="baseline_preview_failed",
-                )
+                raise self._preview_error()
 
             if not await self._async_stop_playback():
-                raise HomeAssistantError(
-                    translation_domain=DOMAIN,
-                    translation_key="baseline_preview_failed",
-                )
+                raise self._preview_error()
             self._baseline_previewing = False
             self._playback_interrupted = False
             self._emit_update()
 
+    def _preview_error(self) -> HomeAssistantError:
+        """Report what blocked a Baseline sound preview."""
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="baseline_preview_failed",
+            translation_placeholders={
+                "reason": self._output_failure or "The speaker did not confirm playback"
+            },
+        )
+
     async def _async_set_active_level(self, requested: SoothingLevel) -> None:
         """Validate and apply one active level while the public lock is held."""
+        self._output_failure = None
         previous_level = self.level
         self._validate_active_level_request()
         preview_was_active = self._baseline_previewing
@@ -834,28 +857,30 @@ class NurserySootherController:
             self._transition(
                 SootherState.ATTENTION_REQUIRED,
                 Recommendation.CHECK_DEVICES,
-                "parent-authorized speaker takeover failed",
+                self._output_failure or "parent-authorized speaker takeover failed",
             )
             await self._async_notify_dependency_problem()
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="level_change_failed",
+                translation_placeholders={
+                    "reason": self._output_failure or self._last_reason
+                },
             )
         self.settings.level = requested
         self._baseline_previewing = False
         now = dt_util.utcnow()
         if not await self._async_apply_level(previous_media):
             self._restore_level_after_failed_effect(previous_level)
-            if self.state is not SootherState.ATTENTION_REQUIRED:
-                self._transition(
-                    SootherState.ATTENTION_REQUIRED,
-                    Recommendation.CHECK_DEVICES,
-                    "parent-selected level could not be applied",
-                )
-                await self._async_notify_dependency_problem()
+            await self._async_handle_playback_recovery_failure(
+                "parent-selected level could not be applied"
+            )
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="level_change_failed",
+                translation_placeholders={
+                    "reason": self._output_failure or self._last_reason
+                },
             )
         self._cancel_provisional_response()
         self._persist_settings()
@@ -896,6 +921,9 @@ class NurserySootherController:
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="devices_unavailable",
+                translation_placeholders={
+                    "reason": " ".join(self._dependency_issues.values())
+                },
             )
         if self.enabled and self._awaiting_playback_confirmation:
             raise ServiceValidationError(
@@ -1089,12 +1117,13 @@ class NurserySootherController:
 
     async def _async_enter_standby(self, reason: str) -> None:
         """Stop owned playback and make Standby the single off state."""
+        self._output_failure = None
         stopped = await self._async_stop_playback()
         if not stopped:
             self._transition(
                 SootherState.ATTENTION_REQUIRED,
                 Recommendation.CHECK_DEVICES,
-                "speaker stop failed",
+                self._output_failure or "speaker stop failed",
             )
             await self._async_notify_dependency_problem()
             return
@@ -1130,7 +1159,7 @@ class NurserySootherController:
         crossfade_entity_id = self._sonos_crossfade_entity_id()
         if (
             crossfade_entity_id is not None
-            and self._native_crossfade_loop_supported(crossfade_entity_id)
+            and not self._native_loop_problem(crossfade_entity_id)
             and await self._async_refresh_entity(crossfade_entity_id)
         ):
             self._native_loop_settings = self._capture_native_loop_settings(
@@ -1150,6 +1179,9 @@ class NurserySootherController:
         if not stopped or not await self._async_wait_for_media_inactive():
             self._native_loop_settings = None
             self._last_error = "explicit_takeover_stop_not_confirmed"
+            self._output_failure = (
+                "Sonos did not confirm stopping the previous playback"
+            )
             return False
 
         self._clear_playback_ownership()
@@ -1197,7 +1229,7 @@ class NurserySootherController:
         self,
         entity_id: str,
         event: Event[EventStateChangedData],
-        dependency_issues: set[str],
+        dependency_issues: dict[str, str],
     ) -> bool:
         """Consume speaker events that belong to independent Baseline playback."""
         if not self._baseline_previewing:
@@ -1345,20 +1377,20 @@ class NurserySootherController:
 
     async def _async_handle_playback_recovery_failure(self, reason: str) -> None:
         """Expose a failed restart instead of claiming silent soothing."""
+        self._output_failure = self._output_failure or reason
         if self._baseline_previewing:
             self._baseline_previewing = False
             self._playback_interrupted = False
             self._emit_update()
             return
-        if (
-            self.state is SootherState.ATTENTION_REQUIRED
-            and self.recommendation is Recommendation.CHECK_DEVICES
+        if self.recommendation is Recommendation.CHECK_DEVICES and (
+            self._last_reason == self._output_failure
         ):
             return
         self._transition(
             SootherState.ATTENTION_REQUIRED,
             Recommendation.CHECK_DEVICES,
-            reason,
+            self._output_failure,
         )
         await self._async_notify_dependency_problem()
 
@@ -1381,9 +1413,11 @@ class NurserySootherController:
             await self._async_handle_dependency_change(old_issues, new_issues)
 
     async def _async_handle_dependency_change(
-        self, old_issues: set[str], new_issues: set[str]
+        self, old_issues: dict[str, str], new_issues: dict[str, str]
     ) -> bool:
         """Handle dependency loss/recovery and return whether it consumed the event."""
+        if old_issues != new_issues and not self.enabled:
+            self._emit_update()
         if new_issues:
             if self.enabled:
                 await self._async_handle_dependency_loss(old_issues, new_issues)
@@ -1395,7 +1429,7 @@ class NurserySootherController:
         return False
 
     async def _async_handle_dependency_loss(
-        self, old_issues: set[str], new_issues: set[str]
+        self, old_issues: dict[str, str], new_issues: dict[str, str]
     ) -> None:
         """Pause policy and lower an active session to its safest level."""
         self._cancel_all_timers()
@@ -1418,7 +1452,7 @@ class NurserySootherController:
         self._transition(
             SootherState.ATTENTION_REQUIRED,
             Recommendation.CHECK_DEVICES,
-            "dependency became unavailable",
+            " ".join(new_issues.values()).rstrip("."),
         )
         if new_issues != old_issues:
             await self._async_notify_dependency_problem()
@@ -2303,10 +2337,7 @@ class NurserySootherController:
         """Notify parents once when a selected dependency becomes unavailable."""
         self._advance_notification_generation()
         await self._async_notify(
-            (
-                "A nursery camera, cry sensor, speaker, or parent notification "
-                "action is unavailable. Cry response is paused at a safe level."
-            ),
+            self._attention_message or self._last_reason,
             [self._level_action(SoothingLevel.STANDBY)] if self.enabled else [],
         )
 
@@ -2436,6 +2467,7 @@ class NurserySootherController:
 
     async def _async_ensure_playback(self) -> bool:
         """Set a capped volume and start either native looping or direct media."""
+        self._output_failure = None
         media_player = self.media_player
         playback_level = self._playback_level()
         if (
@@ -2465,14 +2497,14 @@ class NurserySootherController:
         crossfade_entity_id = self._sonos_crossfade_entity_id()
         if self._native_loop_settings is not None:
             crossfade_entity_id = self._native_loop_settings.crossfade_entity_id
-        if crossfade_entity_id is not None and self._native_crossfade_loop_supported(
-            crossfade_entity_id
-        ):
+        loop_problem = self._native_loop_problem(crossfade_entity_id)
+        if crossfade_entity_id is not None and not loop_problem:
             return await self._async_start_native_crossfade_loop(
                 media, crossfade_entity_id
             )
         if self._native_loop_settings is not None:
             self._last_error = "native_crossfade_loop_unavailable"
+            self._output_failure = loop_problem
             await self._async_cleanup_native_loop(
                 clear_queue=self._native_loop_active,
                 end_session=True,
@@ -2488,6 +2520,7 @@ class NurserySootherController:
         if self._native_loop_settings is None:
             if not await self._async_refresh_entity(crossfade_entity_id):
                 self._last_error = "native_crossfade_refresh_failed"
+                self._output_failure = None
                 return await self._async_start_configured_media(media)
             settings = self._capture_native_loop_settings(crossfade_entity_id)
             if settings is None:
@@ -2527,6 +2560,7 @@ class NurserySootherController:
 
         if not await self._async_refresh_entity(crossfade_entity_id):
             self._last_error = "native_crossfade_refresh_failed"
+            self._output_failure = "Sonos crossfade state could not be refreshed"
             await self._async_stop_playback()
             return False
         crossfade_state = self.hass.states.get(crossfade_entity_id)
@@ -2535,6 +2569,7 @@ class NurserySootherController:
             STATE_ON,
         }:
             self._last_error = "native_crossfade_loop_unavailable"
+            self._output_failure = "Sonos crossfade state is unavailable"
             await self._async_stop_playback()
             return False
         if not await self._async_playback_is_owned_now(notify_interruption=False):
@@ -2736,7 +2771,7 @@ class NurserySootherController:
             self._relinquish_playback()
             await self._async_finalize_playback_interruption(notify=False)
         await self._async_handle_playback_recovery_failure(
-            "Sonos queued playback could not be confirmed"
+            "Sonos did not confirm playback of the queued sound"
         )
 
     async def _async_start_configured_media(
@@ -2844,33 +2879,37 @@ class NurserySootherController:
         media_entry = er.async_get(self.hass).async_get(self.media_player)
         return media_entry is not None and media_entry.platform == SONOS_PLATFORM
 
-    def _native_crossfade_loop_supported(self, crossfade_entity_id: str) -> bool:
-        """Return whether the selected Sonos exposes every proven loop control."""
-        media_state = (
-            self.hass.states.get(self.media_player)
-            if self.media_player is not None
-            else None
-        )
+    def _native_loop_problem(self, crossfade_entity_id: str | None) -> str | None:
+        """Return the first missing Sonos loop capability."""
+        if crossfade_entity_id is None:
+            return "Sonos crossfade control is missing"
         crossfade_state = self.hass.states.get(crossfade_entity_id)
+        if crossfade_state is None or crossfade_state.state not in {
+            STATE_OFF,
+            STATE_ON,
+        }:
+            return "Sonos crossfade state is unavailable"
+        media_state = (
+            self.hass.states.get(self.media_player) if self.media_player else None
+        )
+        if media_state is None or media_state.attributes.get(ATTR_MEDIA_REPEAT) not in {
+            mode.value for mode in RepeatMode
+        }:
+            return "Sonos repeat mode is unavailable"
         if (
-            media_state is None
-            or crossfade_state is None
-            or crossfade_state.state not in {STATE_OFF, STATE_ON}
-            or media_state.attributes.get(ATTR_MEDIA_REPEAT)
-            not in {mode.value for mode in RepeatMode}
-            or self._media_features() & _NATIVE_LOOP_MEDIA_PLAYER_FEATURES
+            self._media_features() & _NATIVE_LOOP_MEDIA_PLAYER_FEATURES
             != _NATIVE_LOOP_MEDIA_PLAYER_FEATURES
         ):
-            return False
-        return all(
-            self.hass.services.has_service(domain, service)
-            for domain, service in (
-                (MEDIA_PLAYER_DOMAIN, SERVICE_CLEAR_PLAYLIST),
-                (MEDIA_PLAYER_DOMAIN, SERVICE_REPEAT_SET),
-                (Platform.SWITCH, SERVICE_TURN_ON),
-                (Platform.SWITCH, SERVICE_TURN_OFF),
-            )
-        )
+            return "Sonos lacks queue or repeat controls"
+        for domain, service in (
+            (MEDIA_PLAYER_DOMAIN, SERVICE_CLEAR_PLAYLIST),
+            (MEDIA_PLAYER_DOMAIN, SERVICE_REPEAT_SET),
+            (Platform.SWITCH, SERVICE_TURN_ON),
+            (Platform.SWITCH, SERVICE_TURN_OFF),
+        ):
+            if not self.hass.services.has_service(domain, service):
+                return f"Action {domain}.{service} is unavailable"
+        return None
 
     def _capture_native_loop_settings(
         self, crossfade_entity_id: str
@@ -3139,6 +3178,7 @@ class NurserySootherController:
                 and not await self._async_wait_for_media_inactive()
             ):
                 self._last_error = "media_stop_not_confirmed"
+                self._output_failure = "Sonos did not confirm the speaker stopped"
                 return False
             self._clear_playback_ownership()
             if native_loop_present:
@@ -3535,6 +3575,14 @@ class NurserySootherController:
         # raise exceptions outside Home Assistant's documented hierarchy.
         except Exception as err:  # noqa: BLE001
             self._last_error = type(err).__name__
+            if isinstance(err, ServiceNotFound):
+                self._output_failure = f"Action {domain}.{service} is unavailable"
+            elif isinstance(err, TimeoutError):
+                self._output_failure = f"Action {domain}.{service} timed out"
+            else:
+                self._output_failure = (
+                    f"Action {domain}.{service} failed ({type(err).__name__})"
+                )
             _LOGGER.warning(
                 "Nursery output %s.%s action failed (%s)",
                 domain,
@@ -3549,7 +3597,7 @@ class NurserySootherController:
             self._transition(
                 SootherState.ATTENTION_REQUIRED,
                 Recommendation.CHECK_DEVICES,
-                "speaker action failed",
+                self._output_failure,
             )
             await self._async_notify_dependency_problem()
             return False
@@ -3567,27 +3615,44 @@ class NurserySootherController:
             return MediaPlayerEntityFeature(0)
         return MediaPlayerEntityFeature(raw_features)
 
-    def _find_dependency_issues(self) -> set[str]:
-        """Return redacted dependency categories that are unavailable."""
-        issues: set[str] = set()
-        for key, entity_id in (
-            (CONF_CRY_SENSOR, self.cry_sensor),
-            (CONF_CAMERA, self.camera),
-            (CONF_MEDIA_PLAYER, self.media_player),
+    def _find_dependency_issues(self) -> dict[str, str]:
+        """Describe each failed check without exporting private entity IDs."""
+        issues: dict[str, str] = {}
+        for key, label, entity_id in (
+            (CONF_CRY_SENSOR, "Cry sensor", self.cry_sensor),
+            (CONF_CAMERA, "Camera", self.camera),
+            (CONF_MEDIA_PLAYER, "Speaker", self.media_player),
         ):
-            if entity_id is None or not self._entity_available(entity_id):
-                issues.add(key)
-        features = self._media_features()
-        if CONF_MEDIA_PLAYER not in issues and (
-            features & _REQUIRED_MEDIA_PLAYER_FEATURES
-            != _REQUIRED_MEDIA_PLAYER_FEATURES
-            or not features & _STOP_MEDIA_PLAYER_FEATURES
-        ):
-            issues.add(CONF_MEDIA_PLAYER)
-        if any(
-            not self._notify_target_available(target) for target in self.notify_targets
-        ):
-            issues.add(CONF_NOTIFY_TARGETS)
+            state = self.hass.states.get(entity_id) if entity_id else None
+            if state is None:
+                issues[key] = f"{label} entity is missing."
+            elif state.state in {STATE_UNAVAILABLE, STATE_UNKNOWN}:
+                issues[key] = f"{label} state is {state.state}."
+        if CONF_MEDIA_PLAYER not in issues:
+            features = self._media_features()
+            missing = [
+                label
+                for flag, label in (
+                    (MediaPlayerEntityFeature.PLAY_MEDIA, "play media"),
+                    (MediaPlayerEntityFeature.VOLUME_SET, "set volume"),
+                    (_STOP_MEDIA_PLAYER_FEATURES, "stop or pause"),
+                )
+                if not features & flag
+            ]
+            if missing:
+                issues[CONF_MEDIA_PLAYER] = (
+                    f"Speaker lacks support for {', '.join(missing)}."
+                )
+        missing_targets = [
+            str(index)
+            for index, target in enumerate(self.notify_targets, start=1)
+            if not self._notify_target_available(target)
+        ]
+        if missing_targets:
+            issues[CONF_NOTIFY_TARGETS] = (
+                f"Caregiver notification action unavailable (configured target "
+                f"{', '.join(missing_targets)})."
+            )
         return issues
 
     def _notify_target_available(self, target: str) -> bool:
@@ -3659,6 +3724,9 @@ class NurserySootherController:
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="devices_unavailable",
+                translation_placeholders={
+                    "reason": " ".join(self._dependency_issues.values())
+                },
             )
         if not self._owns_playback:
             raise ServiceValidationError(

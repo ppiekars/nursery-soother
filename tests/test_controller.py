@@ -725,7 +725,9 @@ async def test_sonos_idle_failure_replaces_cry_attention_with_device_attention(
     assert controller.state is SootherState.ATTENTION_REQUIRED
     assert controller.recommendation is Recommendation.CHECK_DEVICES
     assert controller.diagnostics["playback_owned"] is False
-    assert "unavailable" in _incident_notifications(calls)[-1].data["message"]
+    message = "Action media_player.repeat_set is unavailable."
+    assert controller.status_attributes["attention_message"] == message
+    assert _incident_notifications(calls)[-1].data["message"] == message
 
     @callback
     def _restore_repeat_service(call: ServiceCall) -> None:
@@ -1668,9 +1670,13 @@ async def test_failed_active_level_volume_change_rolls_back_level(
 
     hass.services.async_register("media_player", SERVICE_VOLUME_SET, _fail_volume)
 
-    with pytest.raises(HomeAssistantError):
+    with pytest.raises(HomeAssistantError) as error:
         await controller.async_set_level(SoothingLevel.LEVEL_1)
 
+    reason = "Action media_player.volume_set failed (HomeAssistantError)"
+    assert error.value.translation_placeholders == {"reason": reason}
+    assert controller.status_attributes["attention_message"] == f"{reason}."
+    assert _incident_notifications(calls)[-1].data["message"] == f"{reason}."
     assert controller.level is SoothingLevel.BASELINE
     assert controller.entry.options[CONF_LEVEL] == SoothingLevel.BASELINE.value
     assert controller.state is SootherState.ATTENTION_REQUIRED
@@ -2899,6 +2905,13 @@ async def test_dependency_loss_blocks_automatic_increase_and_recovers_level(
     assert controller.state is SootherState.ATTENTION_REQUIRED
     assert controller.recommendation is Recommendation.CHECK_DEVICES
     assert not controller.dependencies_available
+    assert (
+        controller.status_attributes["attention_message"]
+        == "Camera state is unavailable."
+    )
+    assert controller.status_attributes["dependency_problems"] == [
+        "Camera state is unavailable."
+    ]
     assert controller.level is SoothingLevel.BASELINE
     assert len(_media_calls(calls, SERVICE_VOLUME_SET)) == volume_count
 
@@ -2906,6 +2919,8 @@ async def test_dependency_loss_blocks_automatic_increase_and_recovers_level(
     await hass.async_block_till_done()
 
     assert controller.dependencies_available
+    assert controller.status_attributes["attention_message"] is None
+    assert controller.status_attributes["dependency_problems"] == []
     assert controller.level is SoothingLevel.BASELINE
     assert controller.state is SootherState.SOOTHING
 

@@ -282,7 +282,11 @@ Countdown keys may include `confirmation_gate`, `level_dwell`,
 Several clocks can be active together because, for example, a response dwell,
 the cry-event gap, and the base attention deadline have different meanings.
 Expired or cancelled clocks are removed on the corresponding controller update.
-The custom dashboard card does not render these attributes yet.
+The state sensor also exposes `dependency_problems` and `attention_message`.
+The dashboard shows which dependency or speaker operation failed, including
+an unavailable camera, a missing speaker capability, or Sonos failing to
+confirm queued playback. Caregiver attention after sustained crying has its
+own message. Home Assistant action errors appear when a dashboard command fails.
 
 Explanation keys are `standby`, `soothing`, `gathering_initial_evidence`,
 `confirmation_debounce`, `provisional_response`,

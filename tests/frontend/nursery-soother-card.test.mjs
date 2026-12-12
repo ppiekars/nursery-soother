@@ -124,7 +124,7 @@ test("rejects missing fields and incorrect domains", () => {
 
 test("keeps attention guidance valid when an active level is still selected", () => {
   const card = configuredCard();
-  assert.match(card.shadowRoot.html, /Attention needed — check child and devices/);
+  assert.match(card.shadowRoot.html, /class="banner-text attention-text"/);
   assert.doesNotMatch(card.shadowRoot.html, /reset to Standby/);
   assert.match(card.shadowRoot.html, /class="session-timer"/);
   assert.match(card.shadowRoot.html, /class="speaker-button"/);
@@ -309,5 +309,5 @@ test("reports service failures without exposing camera media helpers", async () 
 
   assert.equal(card.events.length, 1);
   assert.equal(card.events[0].type, "hass-notification");
-  assert.match(card.events[0].detail.message, /could not apply/);
+  assert.equal(card.events[0].detail.message, "speaker unavailable");
 });
